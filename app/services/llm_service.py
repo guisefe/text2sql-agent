@@ -1,5 +1,6 @@
 import logging
 import time
+from contextvars import ContextVar
 from functools import lru_cache
 
 from groq import Groq
@@ -9,10 +10,13 @@ from ..config import settings
 logger = logging.getLogger(__name__)
 
 
+# A cache hit skips the wrapped method. Only an actual call sets a duration.
+_duration: ContextVar[float | None] = ContextVar("provider_duration", default=None)
+
+
 class LLMService:
     def __init__(self) -> None:
         self._client = Groq(api_key=settings.groq_api_key) if settings.groq_api_key else None
-        self._last_inference_ms: float = 0.0
 
         if self._client is None:
             logger.warning("LLM not configured — set GROQ_API_KEY before using /query.")
@@ -25,14 +29,22 @@ class LLMService:
 
     @property
     def last_inference_ms(self) -> float:
-        return self._last_inference_ms
+        return _duration.get() or 0.0
+
+    @property
+    def last_cached(self) -> bool:
+        return _duration.get() is None
 
     @property
     def cache_hits(self) -> int:
-        return self.generate_sql.cache_info().hits
+        return self._cached_sql.cache_info().hits
+
+    def generate_sql(self, user_query: str, prompt: str) -> str:
+        _duration.set(None)
+        return self._cached_sql(user_query, prompt)
 
     @lru_cache(maxsize=256)
-    def generate_sql(self, user_query: str, prompt: str) -> str:
+    def _cached_sql(self, user_query: str, prompt: str) -> str:
         """Generate one SQL statement and cache it by query and complete prompt."""
         if self._client is None:
             raise RuntimeError(
@@ -46,7 +58,7 @@ class LLMService:
             temperature=0,
             max_tokens=256,
         )
-        self._last_inference_ms = (time.perf_counter() - start) * 1000
+        _duration.set((time.perf_counter() - start) * 1000)
 
         raw = response.choices[0].message.content or ""
         sql = self._clean(raw)
@@ -55,7 +67,7 @@ class LLMService:
             logger.warning("LLM returned empty output for: %r", user_query)
             raise RuntimeError("O modelo não conseguiu gerar um SQL válido para essa pergunta.")
 
-        logger.info("SQL gerado (%.0fms): %s", self._last_inference_ms, sql)
+        logger.info("SQL gerado (%.0fms): %s", self.last_inference_ms, sql)
         return sql
 
     @staticmethod

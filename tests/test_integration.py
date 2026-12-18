@@ -58,3 +58,20 @@ def test_query_rejects_short(client):
 def test_query_rejects_offtopic(client):
     response = client.post("/query", json={"query": "Qual a capital do Brasil?"})
     assert response.status_code == 400
+
+
+def test_fallback_reports_total_provider_time(client, monkeypatch):
+    import app.main as main_module
+
+    class RetryLLM(_MockLLM):
+        calls = 0
+
+        def generate_sql(self, user_query, prompt):
+            self.calls += 1
+            self.last_inference_ms = 12 if self.calls == 1 else 7
+            return "invalid" if self.calls == 1 else "SELECT nome FROM clientes"
+
+    monkeypatch.setattr(main_module, "_llm", RetryLLM())
+    response = client.post("/query", json={"query": "Liste os clientes"})
+    assert response.status_code == 200
+    assert response.json()["llm_inference_ms"] == 19

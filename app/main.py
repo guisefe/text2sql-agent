@@ -36,7 +36,6 @@ initialize_database()
 _schema = get_schema_metadata()
 _prompt_builder = PromptBuilder(_schema)
 _llm = LLMService()
-_executor = SQLExecutor(_schema)
 
 
 @app.post("/query", response_model=QueryResponse, tags=["agent"])
@@ -62,24 +61,26 @@ def process_query(request: Request, payload: QueryRequest) -> QueryResponse:
         )
 
     prompt = _prompt_builder.build_prompt(payload.query)
-    hits_before = getattr(_llm, "cache_hits", 0)
+    executor = SQLExecutor(_schema)
 
     try:
         sql = _llm.generate_sql(payload.query, prompt)
     except RuntimeError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    cached = getattr(_llm, "cache_hits", 0) > hits_before
+    cached = getattr(_llm, "last_cached", False)
+    inference_ms = _llm.last_inference_ms
 
     try:
-        rows = _executor.execute(sql)
+        rows = executor.execute(sql)
     except ValueError:
         logger.warning("SQL inválido na primeira tentativa (%r) — tentando fallback.", sql)
         fallback = _prompt_builder.build_fallback_prompt(payload.query, sql)
         try:
             sql = _llm.generate_sql(payload.query, fallback)
-            rows = _executor.execute(sql)
-            cached = False
+            rows = executor.execute(sql)
+            inference_ms += _llm.last_inference_ms
+            cached = cached and getattr(_llm, "last_cached", False)
         except (ValueError, RuntimeError) as exc:
             logger.error("Fallback também falhou: %s", exc)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -94,8 +95,8 @@ def process_query(request: Request, payload: QueryRequest) -> QueryResponse:
         result=rows,
         row_count=len(rows),
         cached=cached,
-        llm_inference_ms=round(_llm.last_inference_ms, 2),
-        sql_execution_ms=round(_executor.last_execution_ms, 2),
+        llm_inference_ms=round(inference_ms, 2),
+        sql_execution_ms=round(executor.last_execution_ms, 2),
         total_ms=round(total_ms, 2),
     )
 
